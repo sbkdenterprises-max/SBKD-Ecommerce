@@ -2,7 +2,7 @@
 
 import { useEffect, useState } from 'react'
 import { database } from '@/lib/firebase'
-import { ref, onValue, set, push, remove, off } from 'firebase/database'
+import { ref, onValue, set, push, remove, off, runTransaction, get } from 'firebase/database'
 import { Lock, Package, Save, CheckCircle, ShoppingBag, Users, TrendingUp, DollarSign, Calendar, MapPin, Phone, Mail, CreditCard, Plus, Edit2, Trash2, X, ShoppingCart } from 'lucide-react'
 import Link from 'next/link'
 import Cart from '@/components/Cart'
@@ -29,6 +29,8 @@ interface Order {
   status: string
   date: string
   userId?: string
+  stockAdjusted?: boolean
+  stockAdjustedAt?: string
   delivery?: {
     status?: 'pending' | 'accepted' | 'out_for_delivery' | 'delivered' | 'cancelled'
     eta?: string
@@ -88,7 +90,9 @@ export default function AdminPage() {
           ordersList.sort((a, b) => new Date(b.date).getTime() - new Date(a.date).getTime())
           setOrders(ordersList)
 
-          const totalRevenue = ordersList.reduce((sum, o) => sum + (o.total || 0), 0)
+          const totalRevenue = ordersList
+            .filter((o: any) => o.paymentStatus === 'paid')
+            .reduce((sum, o) => sum + (o.total || 0), 0)
           const pendingOrders = ordersList.filter(o => o.status === 'pending' || o.status === 'confirmed').length
           const today = new Date().toDateString()
           const todayOrders = ordersList.filter(o => new Date(o.date).toDateString() === today).length
@@ -260,6 +264,42 @@ export default function AdminPage() {
     }
   }
 
+  const markOrderPaid = async (orderId: string, paid: boolean) => {
+    try {
+      const paymentRef = ref(database, `orders/${orderId}/paymentStatus`)
+      await set(paymentRef, paid ? 'paid' : 'pending')
+    } catch (error) {
+      console.error('Error updating payment status:', error)
+      alert('Error updating payment status')
+    }
+  }
+
+  const adjustStockIfNeeded = async (order: Order) => {
+    try {
+      if (!order?.id) return
+      if (order.stockAdjusted) return
+      if (!Array.isArray(order.items) || order.items.length === 0) return
+
+      // Deduct stock for each item (transaction per product)
+      for (const item of order.items) {
+        if (!item?.id || !item.quantity) continue
+        const stockRef = ref(database, `products/${item.id}/stock`)
+        await runTransaction(stockRef, (current) => {
+          const currentNum = typeof current === 'number' ? current : parseInt(String(current || 0), 10) || 0
+          const next = Math.max(currentNum - item.quantity, 0)
+          return next
+        })
+      }
+
+      // Mark stock adjusted (only once)
+      await set(ref(database, `orders/${order.id}/stockAdjusted`), true)
+      await set(ref(database, `orders/${order.id}/stockAdjustedAt`), new Date().toISOString())
+    } catch (error) {
+      console.error('Error adjusting stock:', error)
+      alert('Failed to reduce stock. Please try again.')
+    }
+  }
+
   const updateOrderDelivery = async (
     orderId: string,
     delivery: { status?: string; eta?: string; notes?: string }
@@ -267,6 +307,17 @@ export default function AdminPage() {
     try {
       const deliveryRef = ref(database, `orders/${orderId}/delivery`)
       await set(deliveryRef, delivery)
+
+      // If delivery marked delivered, also mark order status delivered and adjust stock once.
+      if (delivery?.status === 'delivered') {
+        const statusRef = ref(database, `orders/${orderId}/status`)
+        await set(statusRef, 'delivered')
+        const orderSnap = await get(ref(database, `orders/${orderId}`))
+        const fullOrder = orderSnap.val()
+        if (fullOrder) {
+          await adjustStockIfNeeded({ id: orderId, ...fullOrder })
+        }
+      }
     } catch (error) {
       console.error('Error updating delivery:', error)
       alert('Error updating delivery details')
@@ -578,7 +629,12 @@ export default function AdminPage() {
                         {['requested', 'confirmed', 'shipped', 'delivered', 'cancelled'].map((status) => (
                           <button
                             key={status}
-                            onClick={() => updateOrderStatus(order.id, status)}
+                            onClick={async () => {
+                              await updateOrderStatus(order.id, status)
+                              if (status === 'delivered') {
+                                await adjustStockIfNeeded(order)
+                              }
+                            }}
                             className={`px-4 py-2 rounded-lg text-sm font-semibold transition-colors ${
                               order.status === status
                                 ? 'bg-green-600 text-white'
@@ -596,6 +652,38 @@ export default function AdminPage() {
                             Accept Request
                           </button>
                         )}
+                      </div>
+                    </div>
+
+                    {/* Payment */}
+                    <div className="border-t pt-4 mt-4">
+                      <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3">
+                        <div>
+                          <h4 className="font-semibold text-gray-900">Payment</h4>
+                          <p className="text-sm text-gray-600">
+                            Status:{' '}
+                            <span className={order.paymentStatus === 'paid' ? 'text-green-700 font-semibold' : 'text-yellow-700 font-semibold'}>
+                              {order.paymentStatus === 'paid' ? 'Paid' : 'Pending'}
+                            </span>
+                          </p>
+                          <p className="text-xs text-gray-500">
+                            Revenue counts only after marking as Paid.
+                          </p>
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            onClick={() => markOrderPaid(order.id, true)}
+                            className="px-4 py-2 rounded-lg text-sm font-semibold bg-green-600 text-white hover:bg-green-700 transition-colors"
+                          >
+                            Mark Paid
+                          </button>
+                          <button
+                            onClick={() => markOrderPaid(order.id, false)}
+                            className="px-4 py-2 rounded-lg text-sm font-semibold bg-gray-100 text-gray-700 hover:bg-gray-200 transition-colors"
+                          >
+                            Mark Unpaid
+                          </button>
+                        </div>
                       </div>
                     </div>
 
